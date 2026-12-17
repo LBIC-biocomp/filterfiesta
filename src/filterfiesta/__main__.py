@@ -1,20 +1,85 @@
 #!/usr/bin/env python3
+"""
+FilterFiesta: rescoring and filtering of docked ligand poses.
+
+FilterFiesta takes one or more docking runs (SDF poses + a score table +
+receptor PDB) and reduces them to a small, diverse set of high-quality
+molecules by applying, in order, the following steps:
+
+1. **Molecule matching**  - the rows of each score table are matched to the
+   molecules/poses stored in the corresponding SDF file.
+2. **Pose coherence (RMSD)** - for molecules with several docked poses, the
+   in-group RMSD is computed and molecules whose poses are not coherent
+   (RMSD above ``--rmsd_cutoff``) are discarded. The best-scoring pose is
+   kept as the representative of each molecule.
+3. **Docking score** - molecules with a score not lower than
+   ``--score_cutoff`` are discarded (lower score = better).
+4. **PLIF** - a protein-ligand interaction fingerprint (PLIF) is computed for
+   each remaining pose and compared (Jaccard index) with a reference
+   fingerprint built from a user-provided list of binding residues.
+   Molecules with similarity <= ``--plif_cutoff`` are discarded.
+5. **Clustering** - the survivors are clustered (Butina algorithm on
+   fingerprints) and only the centroids of the ``--output_size`` largest
+   clusters are saved.
+
+Outputs (written to the current working directory) are, for each run, a CSV
+table with all computed properties, an SDF file with the selected poses
+(explicit hydrogens added) and a plain-text log file. Existing outputs are
+never overwritten: a numeric suffix (``_1``, ``_2``, ...) is appended instead.
+
+Typical usage
+-------------
+>>> filterfiesta -s scores.csv -d poses.sdf -r receptor.pdb \\
+...              -t "Title" -c "Docking Score" \\
+...              --residues_reference binding_residues.txt
+
+Run ``filterfiesta -h`` for the full list of options.
+
+Notes
+-----
+* The *n*-th entry of ``--docked_molecules``, ``--docked_scores`` and
+  ``--receptors`` must all refer to the same docking run.
+* Score tables and SDF files must describe the same molecules: titles and
+  scores are compared exactly during step 1, and a mismatch aborts the run.
+"""
 
 import argparse
 import pandas as pd
 from rdkit import Chem
 import time
 import re
-from itertools import chain
 from pathlib import Path
-
 from filterfiesta.fingerprints import Fingerprint
-from filterfiesta.newcluster import NewCluster
-from filterfiesta.test_cluster import NewClusterTest
+from filterfiesta.cluster import Cluster
 from filterfiesta.pose_similarity import Similarity
 
 
 class RunLogger:
+    """
+    Line-buffered, human-readable log file for a single FilterFiesta run.
+
+    The log records the run parameters, the number of molecules entering and
+    leaving each filtering step, timings, and any error that aborts the run.
+    It is written next to the other outputs as
+    ``filterfiesta_<output_suffix><run_counter>.log``.
+
+    Parameters
+    ----------
+    output_suffix : str
+        Suffix identifying the run (see ``--output_suffix``).
+    run_counter : str, optional
+        Disambiguating suffix (``""``, ``"_1"``, ``"_2"``, ...) used to avoid
+        overwriting the outputs of previous runs. See `_get_run_counter`.
+
+    Attributes
+    ----------
+    path : pathlib.Path
+        Location of the log file.
+    run_start : float
+        Wall-clock time (``time.time()``) at which the logger was created;
+        used to report the total run time on `close`.
+    """
+
     def __init__(self, output_suffix, run_counter=""):
         self.path = Path(f"filterfiesta_{output_suffix}{run_counter}.log")
         self.run_start = time.time()
@@ -23,19 +88,24 @@ class RunLogger:
         print(f"Logging to {self.path}")
 
     def _header(self, title):
+        """Write a prominent section header (used for each pipeline step)."""
         bar = "=" * 60
         self._write(f"\n{bar}\n  {title}\n{bar}")
 
     def _subheader(self, title):
+        """Write a minor sub-section header."""
         self._write(f"\n--- {title} ---")
 
     def add(self, text):
+        """Append a line of text to the log."""
         self._write(text)
 
     def _write(self, text):
+        """Write ``text`` followed by a newline to the log file."""
         self._file.write(text + "\n")
 
     def close(self):
+        """Write the total elapsed run time and close the log file."""
         total = int(time.time() - self.run_start)
         self._write(f"\n{'='*60}")
         self._write(f"  Total run time: {total} seconds")
@@ -44,8 +114,23 @@ class RunLogger:
 
 
 def create_parser():
+    """
+    Define and parse the command-line interface.
+
+    Returns
+    -------
+    argparse.Namespace
+        Parsed arguments. See ``filterfiesta -h`` for the description of each
+        option.
+
+    Notes
+    -----
+    Despite its name, this function also calls ``parse_args()`` and therefore
+    returns the parsed arguments rather than the parser itself.
+    """
     parser = argparse.ArgumentParser(description="Filter docked molecules based on various parameters.")
 
+    # ---- Input files -------------------------------------------------------
     parser.add_argument(
         "-d", "--docked_molecules",
         nargs="+",
@@ -64,6 +149,8 @@ def create_parser():
         default=["receptor.pdb"],
         help="File(s) containing receptor structures. Defaults to 'receptor.pdb'."
     )
+
+    # ---- Column / property names ------------------------------------------
     parser.add_argument(
         "-t", "--title_column",
         required=True,
@@ -96,11 +183,15 @@ def create_parser():
         default=None,
         help="SDF property containing the score of the conformer. Defaults to the score_column if not set."
     )
+
+    # ---- PLIF reference ----------------------------------------------------
     parser.add_argument(
         "--residues_reference",
         default="binding_residues.txt",
         help="File containing reference residues in the format 'chain:three-letter-residue and residue number'. Defaults to 'binding_residues.txt'."
     )
+
+    # ---- Filter thresholds -------------------------------------------------
     parser.add_argument(
         "--rmsd_cutoff",
         type=float,
@@ -126,6 +217,8 @@ def create_parser():
         default=0.6,
         help="Jaccard similarity cutoff (range 0-1) for Butina clustering. Defaults to 0.6."
     )
+
+    # ---- Output / performance ---------------------------------------------
     parser.add_argument(
         "--output_size",
         type=int,
@@ -149,6 +242,7 @@ def create_parser():
         help="Separator used to load and convert the score files into dataframes."
     )
 
+    # ---- Run modes ---------------------------------------------------------
     parser.add_argument(
         "-split","--split",
         action="store_true",
@@ -167,11 +261,97 @@ def create_parser():
 
 
 def _extract_name_key(title: str) -> str:
+    """
+    Strip the trailing conformer ID from an OpenEye-style molecule title.
+
+    OpenEye applications name poses ``<base>_<stereoisomerID>_<conformerID>``.
+    This returns ``<base>_<stereoisomerID>`` so that all conformers of the
+    same stereoisomer share a key, while different stereoisomers stay distinct.
+
+    Parameters
+    ----------
+    title : str
+        Molecule title, e.g. ``"output_529_1_55"``.
+
+    Returns
+    -------
+    str
+        ``"output_529_1"`` for the example above. Titles that do not end in
+        ``_<digits>_<digits>`` are returned unchanged.
+    """
     m = re.match(r'^(.*?)_(\d+)_(\d+)$', title)
     return f"{m.group(1)}_{m.group(2)}" if m else title
 
 
-def match_molecule_order(input_score_dfs, docked_molecules, receptors, title_column, score_column, sdf_molecule_name, sdf_score_property, log, secondary_property=None, name_key=False):
+def match_molecule_order(input_score_dfs, docked_molecules, receptors,
+                         title_column, score_column, sdf_molecule_name,
+                         sdf_score_property, log, secondary_property=None,
+                         name_key=False):
+    """
+    STEP 1: match each row of a score table to its molecule in the SDF file.
+
+    Score tables and SDF files are not guaranteed to list molecules in the
+    same order. For every (score table, SDF, receptor) triplet this function:
+
+    1. reads titles and scores (and optionally the secondary property)
+       directly from the SDF text, without building RDKit molecules;
+    2. sorts both the score table and the SDF-derived table by title and then
+       by score (ascending), so that within a group of poses the best-scoring
+       one comes first;
+    3. checks that the sorted titles and scores are identical in the two
+       tables, raising ``ValueError`` otherwise;
+    4. stores in the score table a ``"Supplier order"`` column holding, for
+       each row, the index of the matching molecule in the SDF, so that
+       ``supplier[row["Supplier order"]]`` returns the correct pose.
+
+    Parameters
+    ----------
+    input_score_dfs : list of pandas.DataFrame
+        One score table per docking run.
+    docked_molecules : list of str
+        Paths to the SDF files, in the same order as ``input_score_dfs``.
+    receptors : list of str
+        Paths to the receptor PDB files, in the same order. The file name
+        without ``.pdb`` is stored in a new ``"Receptor"`` column.
+    title_column : str
+        Column of the score tables holding molecule titles.
+    score_column : str
+        Column of the score tables holding docking scores.
+    sdf_molecule_name : str
+        SDF property holding the title. The special value ``"_Name"`` means
+        the first line (title line) of each SDF record.
+    sdf_score_property : str
+        SDF property holding the docking score.
+    log : RunLogger
+        Logger used to record the outcome of this step.
+    secondary_property : str, optional
+        SDF property used as an additional grouping key. It is copied into
+        the score table.
+    name_key : bool, optional
+        If True, add a ``"Title Key"`` column obtained with
+        `_extract_name_key` (used later for grouping conformers).
+
+    Returns
+    -------
+    new_score_dfs : list of pandas.DataFrame
+        Sorted score tables with the added columns ``"Supplier order"``,
+        ``"Receptor"`` and, if requested, the secondary property and
+        ``"Title Key"``.
+    supplier_lengths : list of int
+        Number of molecules found in each SDF file (needed to offset indices
+        when the inputs are later pooled).
+
+    Raises
+    ------
+    ValueError
+        If an SDF record lacks the title or score property, or if titles or
+        scores in the SDF and in the score table do not match exactly.
+
+    Notes
+    -----
+    Scores are compared as floats with exact equality, so the CSV and SDF
+    must contain the same numerical values (same rounding).
+    """
     log._header("STEP 1 — MOLECULE MATCHING")
 
     new_score_dfs = []
@@ -197,8 +377,11 @@ def match_molecule_order(input_score_dfs, docked_molecules, receptors, title_col
         found_property = False
         new_molecule=True
 
+        # Parse the SDF as plain text (much faster than building RDKit molecules).
+        # Each record ends with a "$$$$" line; property values follow a "> <NAME>" line.
         with open(docked_molecule, "r") as file:
             for line in file:
+                # The title line is the first line of each SDF record
                 if new_molecule and (sdf_molecule_name=="_Name"):
                     titles.append(line.strip())
                     found_title = True
@@ -214,6 +397,7 @@ def match_molecule_order(input_score_dfs, docked_molecules, receptors, title_col
                     scores.append(float(next(file).strip()))
                     found_property = True
 
+                # End of record: verify that the required properties were found
                 if line.strip() == "$$$$":
                     if not found_title:
                         raise ValueError(
@@ -272,7 +456,50 @@ def match_molecule_order(input_score_dfs, docked_molecules, receptors, title_col
     return new_score_dfs, supplier_lengths
 
 
-def average_conformer_rmsd(input_score_dfs, suppliers,docked_molecules, title_column, score_column, rmsd_cutoff, filter, log, secondary_property=None, name_key=False):
+def average_conformer_rmsd(input_score_dfs, suppliers, docked_molecules,
+                           title_column, score_column, rmsd_cutoff,
+                           filter, log, secondary_property=None,
+                           name_key=False):
+    """
+    STEP 2: pose-coherence filter based on the in-group RMSD of poses.
+
+    Poses are grouped by molecule (by title, by ``"Title Key"`` if
+    ``name_key`` is set, and additionally by ``secondary_property`` if given).
+    For each group the average RMSD between poses is computed through
+    `filterfiesta.pose_similarity.Similarity`. Each group is then collapsed
+    to a single row (the best-scoring pose), and, if ``filter`` is True,
+    groups whose RMSD exceeds ``rmsd_cutoff`` are removed.
+
+    Parameters
+    ----------
+    input_score_dfs : list of pandas.DataFrame
+        Score tables returned by `match_molecule_order`.
+    suppliers : list of rdkit.Chem.SDMolSupplier
+        Suppliers of the docked poses, in the same order as the tables.
+    docked_molecules : list of str
+        SDF file names (used for logging only).
+    title_column : str
+        Column holding molecule titles.
+    score_column : str
+        Column holding docking scores; used to pick the best pose per group.
+    rmsd_cutoff : float
+        Maximum accepted in-group RMSD (same unit as the coordinates, Å).
+    filter : bool
+        If False the RMSD is computed and reported but no molecule is removed
+        (used by ``--save_all``).
+    log : RunLogger
+        Logger used to record the outcome of this step.
+    secondary_property : str, optional
+        Additional grouping column (see ``--sdf_secondary_property``).
+    name_key : bool, optional
+        If True, group by ``"Title Key"`` instead of the raw title.
+
+    Returns
+    -------
+    list of pandas.DataFrame
+        One table per input, with one row per unique molecule and the RMSD
+        information added by ``Similarity.writeBestScore``.
+    """
     log._header("STEP 2 — POSE COHERENCE (RMSD) FILTER")
     log.add(f"RMSD cutoff: {rmsd_cutoff} | Filter active: {filter}")
     start_time = time.time()
@@ -306,7 +533,36 @@ def average_conformer_rmsd(input_score_dfs, suppliers,docked_molecules, title_co
     return new_score_dfs
 
 
-def docking_score_filter(input_dfs, suppliers, docked_molecules, score_column, score_cutoff, filter, log):
+def docking_score_filter(input_dfs, suppliers, docked_molecules,
+                         score_column, score_cutoff, filter, log):
+    """
+    STEP 3: keep only molecules with a docking score below a cutoff.
+
+    The comparison is strict (``score < score_cutoff``) and assumes that
+    *lower scores are better* (e.g. docking energies in kcal/mol).
+
+    Parameters
+    ----------
+    input_dfs : list of pandas.DataFrame
+        Tables returned by `average_conformer_rmsd`.
+    suppliers : list of rdkit.Chem.SDMolSupplier
+        Unused here; kept for a uniform signature across pipeline steps.
+    docked_molecules : list of str
+        SDF file names (used for logging only).
+    score_column : str
+        Column holding docking scores.
+    score_cutoff : float
+        Molecules with ``score >= score_cutoff`` are removed.
+    filter : bool
+        If False, no molecule is removed.
+    log : RunLogger
+        Logger used to record the outcome of this step.
+
+    Returns
+    -------
+    list of pandas.DataFrame
+        Filtered tables, one per input.
+    """
     log._header("STEP 3 — DOCKING SCORE FILTER")
     log.add(f"Score cutoff: {score_cutoff} | Filter active: {filter}")
     start_time = time.time()
@@ -333,6 +589,26 @@ def docking_score_filter(input_dfs, suppliers, docked_molecules, score_column, s
 
 
 def _residue_sort_key(r):
+    """
+    Sorting key for fingerprint residue labels: the residue number.
+
+    Parameters
+    ----------
+    r : str
+        Residue label of the form ``"X:RES123-IA"``, where ``X`` is a
+        single-character chain ID, ``RES`` the residue name, ``123`` the
+        residue number and ``IA`` the interaction type.
+
+    Returns
+    -------
+    int
+        All digits found after the colon, read as a single integer.
+
+    Raises
+    ------
+    ValueError
+        If the label does not follow the expected format.
+    """
     # Expected format: "X:RES123-IA" where X is a single-char chain
     parts = r.split(':')
     if len(parts) != 2 or len(parts[0]) != 1:
@@ -343,7 +619,62 @@ def _residue_sort_key(r):
     return int(''.join(filter(str.isdigit, parts[1])))
 
 
-def plif_filter(input_dfs,reference_file, plif_cutoff,receptors, suppliers, docked_molecules,filter, log):
+def plif_filter(input_dfs, reference_file, plif_cutoff,
+                receptors, suppliers, docked_molecules,
+                filter, log):
+    """
+    STEP 4: filter molecules by similarity of their PLIF to a reference.
+
+    A protein-ligand interaction fingerprint (PLIF) is computed for each
+    pose. The fingerprint has one bit per (residue, interaction type) pair,
+    with 8 interaction types per residue (``VDW``, ``AR-FF``, ``AR-EF``,
+    ``HBD``, ``HBA``, ``I+``, ``I-``, ``ME``). The fingerprint columns are the
+    union of the residues of *all* receptors, so that poses docked on
+    different receptors are comparable.
+
+    The reference fingerprint is built from ``reference_file``: every
+    interaction type of every listed residue is set to 1. The Jaccard index
+    between each pose fingerprint and this reference is stored in a column
+    named after the reference file (``<file name without .txt> similarity``).
+    Because the Jaccard index divides by the *union* of the two fingerprints,
+    interactions made with residues outside the reference list lower the
+    score.
+
+    Parameters
+    ----------
+    input_dfs : list of pandas.DataFrame
+        Tables returned by `docking_score_filter`.
+    reference_file : str
+        Text file with one residue per line in ``Chain:ResidueName+Number``
+        format (e.g. ``X:SER441``). Residue names must be 3 letters long.
+    plif_cutoff : float
+        Molecules are kept if their similarity is strictly greater than this
+        value. ``0`` keeps molecules sharing at least one interaction with the
+        reference, ``-1`` keeps everything, values close to ``1`` demand an
+        almost perfect match.
+    receptors : list of str
+        Receptor PDB files, in the same order as ``input_dfs``.
+    suppliers : list of rdkit.Chem.SDMolSupplier
+        Suppliers of the docked poses, in the same order.
+    docked_molecules : list of str
+        SDF file names (used for logging only).
+    filter : bool
+        If False, the similarity column is computed but no molecule removed.
+    log : RunLogger
+        Logger used to record the outcome of this step.
+
+    Returns
+    -------
+    list of pandas.DataFrame
+        Tables with the added similarity column, filtered if requested.
+
+    Raises
+    ------
+    ValueError
+        If a residue label has an unexpected format or if the reference
+        vector and the fingerprint have a different number of columns (e.g.
+        a reference residue is absent from every receptor).
+    """
     log._header("STEP 4 — PLIF FILTER")
     log.add(f"PLIF cutoff: {plif_cutoff} | Filter active: {filter}")
     log.add(f"Reference file: {reference_file}")
@@ -368,6 +699,7 @@ def plif_filter(input_dfs,reference_file, plif_cutoff,receptors, suppliers, dock
     # Create an empty dataframe with the unique residues as columns, will be the template for the following ones
     empty_df = pd.DataFrame(columns=unique_residues) # !!! Add dictionary with datatype bool.
     empty_df = empty_df.astype(int)
+    # Interaction types encoded for each residue (8 bits per residue)
     ia_types = ["VDW","AR-FF","AR-EF","HBD","HBA","I+","I-","ME",]
 
     # Create fingerprints
@@ -377,6 +709,7 @@ def plif_filter(input_dfs,reference_file, plif_cutoff,receptors, suppliers, dock
         table=f.plif()
 
         print(f"Creating table")
+        # Align this receptor's fingerprint to the common column set (missing residues -> 0)
         sorted_table = pd.concat([empty_df, table], ignore_index=True).fillna(0)
 
         # Create reference vectors and calculate Jaccard index
@@ -415,6 +748,7 @@ def plif_filter(input_dfs,reference_file, plif_cutoff,receptors, suppliers, dock
             score_df[col_name] = similarity
 
             # Select only molecules complying with the selected cutoff for the specific reference fingerprint
+            # (strict inequality: a cutoff of 0 keeps molecules with at least one shared interaction)
             print(f"filtering based on {col_name}")
             if filter:
                 score_df = score_df[(score_df[col_name]>plif_cutoff)]
@@ -428,7 +762,49 @@ def plif_filter(input_dfs,reference_file, plif_cutoff,receptors, suppliers, dock
     return new_score_dfs
 
 
-def cluster_filter(input_dfs, supplier_lengths, suppliers, clustering_cutoff, clusters_to_save, cluster_n_workers, grouped, log):
+def cluster_filter(input_dfs, supplier_lengths, suppliers,
+                   clustering_cutoff, clusters_to_save, cluster_n_workers,
+                   grouped, log):
+    """
+    STEP 5: cluster the surviving molecules and keep cluster representatives.
+
+    Molecules are clustered with the Butina algorithm
+    (`filterfiesta.cluster.Cluster`) using ``clustering_cutoff``. Only the
+    centroid of each cluster is retained, and only for the first
+    ``clusters_to_save`` clusters (cluster numbers are expected to be ordered
+    by decreasing population, i.e. the most populated clusters are kept).
+
+    Parameters
+    ----------
+    input_dfs : list of pandas.DataFrame
+        Tables returned by `plif_filter`.
+    supplier_lengths : list of int
+        Number of molecules in each SDF, used to shift ``"Supplier order"``
+        indices when the inputs are pooled.
+    suppliers : list of rdkit.Chem.SDMolSupplier
+        Suppliers of the docked poses.
+    clustering_cutoff : float
+        Threshold passed to the Butina clustering (see ``--clustering_cutoff``).
+    clusters_to_save : int
+        Number of clusters (hence output molecules) to keep per output.
+    cluster_n_workers : int
+        Number of parallel processes used for clustering.
+    grouped : bool
+        If True, all inputs are pooled and clustered together, so molecules
+        from different receptors/libraries compete for the same clusters. If
+        False, each input is clustered independently.
+    log : RunLogger
+        Logger used to record the outcome of this step.
+
+    Returns
+    -------
+    list of pandas.DataFrame
+        One table per output (a single table when ``grouped``), with the
+        added columns ``"Cluster number"`` and ``"Cluster centroid"``. When
+        pooled, ``"Concatenated Supplier order"`` holds the index in the
+        concatenated supplier and ``"Supplier order"`` is restored to the
+        index in the original SDF.
+    """
     log._header("STEP 5 — CLUSTERING")
     log.add(f"Clustering cutoff: {clustering_cutoff} | Grouped: {grouped} | Max clusters to save: {clusters_to_save}")
     start_time = time.time()
@@ -436,6 +812,9 @@ def cluster_filter(input_dfs, supplier_lengths, suppliers, clustering_cutoff, cl
     new_score_dfs = []
 
     if grouped:
+        # Pool all inputs into one table and one supplier. Indices of every table after
+        # the first are shifted by the number of molecules in the preceding SDF files;
+        # the original index is kept so it can be restored after clustering.
         concatenated_dfs=input_dfs[0].copy()
         concatenated_dfs["Original Supplier order"] = concatenated_dfs["Supplier order"].map(int)
 
@@ -453,8 +832,8 @@ def cluster_filter(input_dfs, supplier_lengths, suppliers, clustering_cutoff, cl
         input_dfs=[concatenated_dfs]
 
     for supplier, score_df in zip(suppliers, input_dfs):
-        c=NewClusterTest(supplier, score_df)
-        numbers, centroids=c.NewClusterDajeDarko(n_workers=cluster_n_workers, cutoff=clustering_cutoff)
+        c=Cluster(supplier, score_df)
+        numbers, centroids=c.ButinaClustering(n_workers=cluster_n_workers, cutoff=clustering_cutoff)
 
         # update log
         n_clusters = len(set(numbers))
@@ -470,13 +849,15 @@ def cluster_filter(input_dfs, supplier_lengths, suppliers, clustering_cutoff, cl
         score_df["Cluster number"] = numbers.astype(int)
         score_df["Cluster centroid"] = centroids.astype(int)
 
-        # Save centroids from 500 most populated cluster
+        # Save centroids from the `clusters_to_save` most populated clusters
         score_df = score_df[(score_df["Cluster centroid"] == 1)]
         score_df = score_df[(score_df["Cluster number"] < clusters_to_save)]
 
         # update log
         log.add(f"  Molecules saved (top {clusters_to_save} clusters): {len(score_df)}")
 
+        # Pooled mode: keep the pooled index (needed to fetch molecules from the
+        # concatenated supplier) and restore the per-file index in "Supplier order"
         if 'Original Supplier order' in score_df.columns:
             score_df['Concatenated Supplier order']=score_df['Supplier order']
             score_df['Supplier order']=score_df['Original Supplier order']
@@ -489,6 +870,23 @@ def cluster_filter(input_dfs, supplier_lengths, suppliers, clustering_cutoff, cl
 
 
 def _get_run_counter(output_suffix: str) -> str:
+    """
+    Find a suffix that avoids overwriting the outputs of previous runs.
+
+    Looks in the current directory for log, CSV and SDF files produced with
+    the same ``output_suffix``.
+
+    Parameters
+    ----------
+    output_suffix : str
+        Value of ``--output_suffix``.
+
+    Returns
+    -------
+    str
+        ``""`` if no previous output exists, otherwise ``"_1"``, ``"_2"``, ...
+        (the first counter not yet in use).
+    """
     def any_exists(counter):
         patterns = [
             f"filterfiesta_{output_suffix}{counter}.log",
@@ -512,6 +910,28 @@ def _get_run_counter(output_suffix: str) -> str:
 
 
 def _write_output(df, supplier, csv_path, sdf_path, log):
+    """
+    Write one CSV table and the matching SDF file of selected molecules.
+
+    The internal bookkeeping columns (``"Supplier order"`` and, if present,
+    ``"Concatenated Supplier order"``) are used to fetch the molecules from
+    ``supplier`` and are removed from the CSV. Hydrogens are added (with
+    coordinates) to every molecule before writing the SDF. The order of rows
+    in the CSV and of molecules in the SDF is the same.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Final table of selected molecules. Modified in place (internal
+        columns are dropped).
+    supplier : sequence of rdkit.Chem.Mol
+        Molecules indexable by the ``"Supplier order"`` values (or by
+        ``"Concatenated Supplier order"`` for pooled output).
+    csv_path, sdf_path : pathlib.Path
+        Output file paths.
+    log : RunLogger
+        Logger used to record the written files.
+    """
     if 'Concatenated Supplier order' in df.columns:
         selected_mols = [supplier[i] for i in df['Concatenated Supplier order'] if supplier[i] is not None]
         df.drop('Concatenated Supplier order', axis=1, inplace=True)
@@ -531,7 +951,44 @@ def _write_output(df, supplier, csv_path, sdf_path, log):
     log.add(f"  SDF:  {sdf_path} ({len(selected_mols)} molecules written)")
 
 
-def save(input_dfs, docked_scores, docked_molecules, suppliers, output_suffix, grouped, log, run_counter=""):
+def save(input_dfs, docked_scores, docked_molecules,
+         suppliers, output_suffix, grouped,
+         log, run_counter=""):
+    """
+    Write the final CSV/SDF outputs.
+
+    Output naming:
+
+    * grouped, single input : ``filterfiesta_<suffix><counter>.{csv,sdf}``
+    * grouped, several inputs: ``filterfiesta_grouped_<suffix><counter>.{csv,sdf}``
+    * not grouped (``--split``): one pair per input,
+      ``filterfiesta_<input stem>_<suffix><counter>.{csv,sdf}``
+
+    Parameters
+    ----------
+    input_dfs : list of pandas.DataFrame
+        Final tables (a single table when ``grouped``).
+    docked_scores, docked_molecules : list of str
+        Input score/SDF paths, used to name the per-input outputs.
+    suppliers : list of rdkit.Chem.SDMolSupplier
+        Suppliers of the docked poses.
+    output_suffix : str
+        Value of ``--output_suffix``.
+    grouped : bool
+        Whether the results come from pooled inputs.
+    log : RunLogger
+        Logger used to record the written files.
+    run_counter : str, optional
+        Suffix returned by `_get_run_counter`.
+
+    Notes
+    -----
+    In grouped mode only ``input_dfs[0]`` is written, which is correct when
+    the tables were pooled by `cluster_filter`. With ``--save_all`` and
+    several input files the tables are *not* pooled before this step, so
+    only the first input would be written; use a single input file with
+    ``--save_all``, or run it once per input.
+    """
     log._header("OUTPUT")
     start_time = time.time()
     print("Writing output files...")
@@ -561,6 +1018,17 @@ def save(input_dfs, docked_scores, docked_molecules, suppliers, output_suffix, g
 
 
 def main():
+    """
+    Command-line entry point: run the full FilterFiesta pipeline.
+
+    Pipeline: molecule matching -> RMSD filter -> docking-score filter ->
+    PLIF filter -> clustering -> output. With ``--save_all`` the filters are
+    only evaluated (not applied), clustering is skipped, and a table with all
+    computed properties is written for every molecule.
+
+    Any exception is written to the log file before being re-raised, and the
+    log is closed so that the run time and error are always recorded.
+    """
     print("""    ______ ____ __   ______ ______ ____   ______ ____ ______ _____ ______ ___
    / ____//  _// /  /_  __// ____// __ \\ / ____//  _// ____// ___//_  __//   |
   / /_    / / / /    / /  / __/  / /_/ // /_    / / / __/   \\__ \\  / /  / /| |
@@ -570,6 +1038,7 @@ def main():
 """)
     args=create_parser()
 
+    # Avoid overwriting outputs of earlier runs with the same --output_suffix
     run_counter = _get_run_counter(args.output_suffix)
     log = RunLogger(args.output_suffix, run_counter=run_counter)
 
@@ -586,7 +1055,7 @@ def main():
     log.add(f"Title column:        {args.title_column}")
     log.add(f"Score column:        {args.score_column}")
     log.add(f"SDF title property:  {args.sdf_title_property}")
-    log.add(f"Name key: {args.name_key}")
+    log.add(f"Name key:            {args.name_key}")
     if args.sdf_secondary_property:
         log.add(f"SDF secondary property:  {args.sdf_secondary_property}")
     log.add(f"SDF score property:  {args.sdf_score_property}")
@@ -602,6 +1071,7 @@ def main():
     log.add(f"Reference residues:  {args.residues_reference}")
 
     try:
+        # The score property in the SDF defaults to the score column name of the CSV
         if not args.sdf_score_property:
             args.sdf_score_property=args.score_column
 
@@ -614,6 +1084,7 @@ def main():
             mol_count = len(pd.read_csv(csv, sep=args.separator))
             log.add(f"  {sdf}: {mol_count} molecules in score table | receptor: {rec}")
 
+        # STEP 1: match score tables to SDF records
         right_order_dfs, supplier_lengths=match_molecule_order(dfs,
                                             docked_molecules=args.docked_molecules,
                                             receptors=args.receptors,
@@ -626,6 +1097,7 @@ def main():
                                             name_key=args.name_key
                                             )
 
+        # STEP 2: pose coherence (RMSD)
         rmsd_filtered_dfs=average_conformer_rmsd(right_order_dfs,
                                                 suppliers=suppliers,
                                                 docked_molecules=args.docked_molecules,
@@ -638,6 +1110,7 @@ def main():
                                                 name_key=args.name_key
                                                 )
 
+        # STEP 3: docking score
         filtered_docking_dfs=docking_score_filter(rmsd_filtered_dfs,
                                                 suppliers=suppliers,
                                                 docked_molecules=args.docked_molecules,
@@ -647,6 +1120,7 @@ def main():
                                                 log=log
                                                 )
 
+        # STEP 4: protein-ligand interaction fingerprint
         plif_filtered_dfs=plif_filter(filtered_docking_dfs,
                                     reference_file=args.residues_reference,
                                     plif_cutoff=args.plif_cutoff,
@@ -658,6 +1132,7 @@ def main():
                                     )
 
         if args.save_all:
+            # Inspection mode: no filtering, no clustering, write all measured properties
             save(input_dfs=plif_filtered_dfs,
             docked_scores=args.docked_scores,
             docked_molecules=args.docked_molecules,
@@ -669,6 +1144,7 @@ def main():
             )
 
         else:
+            # STEP 5: clustering and selection of representatives
             clusterd_dfs=cluster_filter(input_dfs=plif_filtered_dfs,
                                     supplier_lengths=supplier_lengths,
                                     suppliers=suppliers,
@@ -689,6 +1165,7 @@ def main():
                 run_counter=run_counter
                 )
     except Exception as e:
+        # Record the failure in the log before propagating it
         log.add(f"\nERROR: {type(e).__name__}: {e}")
         log.close()
         raise

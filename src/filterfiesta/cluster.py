@@ -4,278 +4,140 @@ from rdkit import DataStructs
 from tqdm import tqdm
 from array import array
 import numpy as np
-from rdkit import DataStructs
 from rdkit.ML.Cluster import Butina # type: ignore
-import time
+import os
+import pickle
+from multiprocessing import Pool
+
+# Read-only data shared with the worker processes. Set ONCE per worker by
+# NewCluster._init_worker (instead of being re-pickled with every chunk of
+# tasks, which is what happens when the data is carried inside a partial).
+_WORKER_FPS = None
+_WORKER_CUTOFF = None
 
 class Cluster:
-    def __init__(self, ligands, scores=None, issimple=False):
+    def __init__(self, ligands, scores):
         morgan_gen = rdFingerprintGenerator.GetMorganGenerator(radius=4, fpSize=1024) # !!! to separate into its own method
         print("Generating Morgan fingerprints...")
-        #self.morgan_fingerprints = [morgan_gen.GetFingerprint(ligands[i]) for i in tqdm(scores["Supplier order"]) if ligands[i] is not None]
-        #self.from_idx_to_fp = {i:fp for i,fp in enumerate([morgan_gen.GetFingerprint(ligands[i]) for i in tqdm(scores["Supplier order"]) if ligands[i] is not None])}
 
-        if issimple and scores==None:
-            self.morgan_fingerprints = [morgan_gen.GetFingerprint(i) for i in tqdm(ligands)]
-        elif not issimple and scores != None:
-            self.morgan_fingerprints = [morgan_gen.GetFingerprint(ligands[i]) for i in tqdm(scores["Supplier order"]) if ligands[i] is not None]
-        else:
-            raise ValueError(f"Incompatible arguments: scores = {scores}, issimple = {issimple}")
+        self.from_idx_to_fp = {i:fp for i,fp in enumerate([morgan_gen.GetFingerprint(ligands[i]) for i in tqdm(scores["Supplier order"]) if ligands[i] is not None])}
 
-    def ClusterData(self, data, nPts, distThresh, isDistData=False, reordering=False):
-        """  clusters the data points passed in and returns the list of clusters
 
-        **Arguments**
+    @staticmethod
+    def _init_worker(fingerprints, cutoff):
+        """Pool initializer: runs once in each worker process at startup."""
+        global _WORKER_FPS, _WORKER_CUTOFF
+        _WORKER_FPS = fingerprints
+        _WORKER_CUTOFF = cutoff
 
-          - data: a list, tuple, or numpy array of items with the input data
-            (see discussion of _isDistData_ argument for the exception)
+    @staticmethod
+    def _compute_row(i):
+        """Worker function: compute neighbor matches for index i against
+        fingerprints[:i]. Reads the fingerprints/cutoff from the per-worker
+        globals set by _init_worker, so the only thing sent with each task
+        is the integer i. Returns (i, matched_positions) so the caller can
+        always tell which row a result belongs to, regardless of the order
+        results come back in."""
+        similarities = np.asarray(DataStructs.BulkTanimotoSimilarity(_WORKER_FPS[i], _WORKER_FPS[:i]))
+        distances = 1 - similarities
+        matched = np.nonzero(distances <= _WORKER_CUTOFF)[0]
+        return i, matched.tolist()
 
-          - nPts: the number of points to be used
+    @staticmethod
+    def zigzag_order(n):
+        """Interleave small and large i values (1, n-1, 2, n-2, ...) so that
+        consecutive tasks - and therefore chunks built from consecutive
+        tasks - have roughly constant total cost, instead of ascending order
+        which puts all the cheap tasks first and all the expensive tasks last."""
+        order = []
+        lo, hi = 1, n - 1
+        while lo <= hi:
+            order.append(lo)
+            if hi != lo:
+                order.append(hi)
+            lo += 1
+            hi -= 1
+        return order
 
-          - distThresh: elements within this range of each other are considered
-            to be neighbors
+    @staticmethod
+    def resolve_n_workers(n_workers=None):
+        """Explicit value wins. Otherwise: SLURM allocation if running under
+        SLURM with --cpus-per-task, else the CPUs this process may use, else
+        the machine's core count."""
+        if n_workers is not None:
+            return n_workers
+        slurm_cpus = os.environ.get("SLURM_CPUS_PER_TASK")
+        if slurm_cpus:
+            return int(slurm_cpus)
+        if hasattr(os, "sched_getaffinity"):
+            return len(os.sched_getaffinity(0))
+        return os.cpu_count()
 
-          - isDistData: set this toggle when the data passed in is a
-              distance matrix.  The distance matrix should be stored
-              in one of two formats: as an nxn NumPy array, or as a
-              symmetrically stored list or 1D array generated using a
-              similar process to the example below:
 
-                dists = []
-                for i in range(nPts):
-                  for j in range(i):
-                    dists.append( distfunc(i,j) )
+    def calculate_neighbors_parallel(self, cutoff, number_of_fingerprints, n_workers=None, chunksize=None, checkpoint_path=None):
+        """Parallel neighbor counting for self.from_idx_to_fp. Must run on the
+        pristine, unpopped from_idx_to_fp (keys 0..n-1 contiguous), since
+        rows are addressed by position.
 
-        **Returns**
-
-          - a tuple of tuples containing information about the clusters:
-             ( (cluster1_elem1, cluster1_elem2, ...),
-               (cluster2_elem1, cluster2_elem2, ...),
-               ...
-             )
-             The first element for each cluster is its centroid.
-
+        If checkpoint_path is given, the counts are pickled there as soon as
+        they are computed (write-only: this function never loads from it, so
+        a stale file from another cutoff/dataset can never be reused silently).
         """
-        if isDistData:
-            # Check if data is a supported type
-            if not isinstance(data, (list, tuple, np.ndarray)):
-                raise TypeError(f"Unsupported type for data, {type(data)}")
+        fingerprints = list(self.from_idx_to_fp.values())
+        from_idx_to_neighbors = {i: 0 for i in range(number_of_fingerprints)}
 
-            # Check if data is a 1D array or list
-            if isinstance(data, (list, tuple)) or (isinstance(data, np.ndarray) and data.ndim == 1):
-                # Check if data length matches the required number of points
-                if len(data) != (nPts * (nPts - 1)) // 2:
-                    raise ValueError("Mismatched input data dimension and nPts")
+        n_workers = Cluster.resolve_n_workers(n_workers)
+        order = Cluster.zigzag_order(number_of_fingerprints)
 
-                # Create a distance matrix from the 1D data
-                dist_matrix = np.zeros((nPts, nPts))
-                idx = np.tril_indices(nPts, -1)
-                dist_matrix[idx] = data
-                dist_matrix += dist_matrix.T
-            else:
-                # Check if data is a matrix of the correct shape and use it as distance matrix
-                if data.shape != (nPts, nPts):
-                    raise ValueError(f"Input data with shape {data.shape} is not a matrix of the required shape {(nPts, nPts)}")
-                dist_matrix = data
-        else:
-            raise ValueError
+        if chunksize is None:
+            # aim for ~20 chunks per worker, so the pool has room to balance
+            # load even with the zig-zag ordering already smoothing things out
+            chunksize = max(1, len(order) // (n_workers * 20))
 
-        # Initialize neighbor lists
-        neighbor_lists = [np.where(dist_matrix[i] <= distThresh)[0].tolist() for i in range(nPts)]
+        print(f"Using {n_workers} worker processes, chunksize {chunksize}")
 
-        # Sort points by the number of neighbors in descending order
-        sorted_indices = [(len(neighbors), idx) for idx, neighbors in enumerate(neighbor_lists)]
-        sorted_indices.sort(reverse=True)
+        with Pool(processes=n_workers, initializer=Cluster._init_worker, initargs=(fingerprints, cutoff)) as pool:
+            # mininterval: seconds between bar refreshes; keeps SLURM log files readable (lower it for interactive use)
+            for i, matched_positions in tqdm(pool.imap_unordered(Cluster._compute_row, order, chunksize=chunksize), total=len(order), mininterval=30):
+                from_idx_to_neighbors[i] += len(matched_positions)
+                for j in matched_positions:
+                    from_idx_to_neighbors[j] += 1
 
-        # Initialize clusters and a seen array to keep track of processed points
-        clusters = []
-        seen = np.zeros(nPts, dtype=bool)
+        if checkpoint_path is not None:
+            with open(checkpoint_path, "wb") as f:
+                pickle.dump(from_idx_to_neighbors, f)
 
-        # Process all candidate clusters that have at least two members
-        while sorted_indices and sorted_indices[0][0] > 1:
-            _, idx = sorted_indices.pop(0)
-            if seen[idx]:
-                continue
-
-            # Create a new cluster and mark points as seen
-            cluster = [idx]
-            seen[idx] = True
-            for neighbor in neighbor_lists[idx]:
-                if not seen[neighbor]:
-                    cluster.append(neighbor)
-                    seen[neighbor] = True
-
-            clusters.append(tuple(cluster))
-
-        # Process any remaining single-point clusters
-        while sorted_indices:
-            _, idx = sorted_indices.pop(0)
-            if seen[idx]:
-                continue
-            clusters.append(tuple([idx]))
-        return tuple(clusters)
-
-    def cluster(self,cutoff=0.2):
-
-        start = time.time()
-
-        distance_matrix = []
-        number_of_fps = len(self.morgan_fingerprints)
-
-        print("Calculating similarities...")
-        for i in tqdm(range(1,number_of_fps)): # from 1 and not 0 to avoid calculating similarity of a molecule with itself
-
-            # calculate tanimoto similarity values
-            similarities = DataStructs.BulkTanimotoSimilarity(self.morgan_fingerprints[i],
-                                                              self.morgan_fingerprints[:i]) # [:i] is to avoid calculating two times the same distances
-            # from similarities calculate tanimoto distances: distance = (1 - similarity)
-            distance_matrix.extend([1-x for x in similarities]) # avoids having a list of lists of progressively longer length, Butina.ClusterData accepts only a monodimensional list
-        print("Forming clusters...")
-        clusters = self.ClusterData(distance_matrix,number_of_fps,cutoff,isDistData=True)
-
-        # create arrays filled with 0s, to be later filled with cluster numbers and bools for cluster centroids
-        cluster_number=np.zeros((number_of_fps))
-        cluster_centroid=np.zeros((number_of_fps))
+        return from_idx_to_neighbors
 
 
-        for i,cluster in enumerate(clusters):
-            for molecule in cluster:
-                cluster_number[molecule]=i
-            cluster_centroid[cluster[0]]=1
-
-        end = time.time()
-
-        duration = end - start
-
-        print(f"Done. Found {len(clusters)} clusters")
-
-        print("Cluster_number:\n", cluster_number)
-
-        print("Time:",duration)
-
-        return (cluster_number,cluster_centroid, duration)
-
-
-    '''def calculate_cluster(self,cutoff=0.2):
-        # generate the distance matrix:
-        distance_matrix = []
-        number_of_fps = len(self.morgan_fingerprints)
-
-        for i in tqdm(range(1,number_of_fps)): # from 1 and not 0 to avoid calculating similarity of a molecule with itself
-
-            # calculate tanimoto similarity values
-            similarities = DataStructs.BulkTanimotoSimilarity(self.morgan_fingerprints[i],
-                                                              self.morgan_fingerprints[:i]) # [:i] is to avoid calculating two times the same distances
-
-            # from similarities calculate tanimoto distances: distance = (1 - similarity)
-            distance_matrix.extend([1-x for x in similarities]) # avoids having a list of lists of progressively longer length, Butina.ClusterData accepts only a monodimensional list
-        self.clusters = Butina.ClusterData(distance_matrix,number_of_fps,cutoff,isDistData=True)
-        return self.clusters
-    '''
-
-
-    '''def NewCluster(self,cutoff=0.2):
-        number_of_fps = len(self.morgan_fingerprints)
-        distance_matrix = np.empty(number_of_fps * (number_of_fps - 1) // 2, dtype=bool)
-
-        for i in tqdm(range(1,number_of_fps)): # from 1 and not 0 to avoid calculating similarity of a molecule with itself
-
-            # calculate tanimoto similarity values
-            similarities = np.asarray(DataStructs.BulkTanimotoSimilarity(self.morgan_fingerprints[i],
-                                                              self.morgan_fingerprints[:i])) # [:i] is to avoid calculating two times the same distances
-            # from similarities calculate tanimoto distances: distance = (1 - similarity)
-            start = i * (i - 1) // 2
-            distance_matrix[start:start + i] = (1 - similarities) <= cutoff # avoids having a list of lists of progressively longer length, Butina.ClusterData accepts only a monodimensional list
-            del similarities
-        clusters = self.NewClusterData(distance_matrix,number_of_fps,cutoff,isDistData=True)
-
-        # create arrays filled with 0s, to be later filled with cluster numbers and bools for cluster centroids
-        cluster_number=np.zeros((number_of_fps))
-        cluster_centroid=np.zeros((number_of_fps), dtype=bool)
-
-
-        for i,cluster in enumerate(clusters):
-            for molecule in cluster:
-                cluster_number[molecule]=i
-            cluster_centroid[cluster[0]]=1
-            del cluster
-
-        return (cluster_number,cluster_centroid)
-
-    def _neighbor_lists_from_fingerprints(self, cutoff, ):
-        n = len(self.morgan_fingerprints)
-        neighbor_lists = ([array('i') for _ in range(n)], [])
-
-        for i in tqdm(range(n)):
-            if i > 0:
-                similarities = np.asarray(
-                    DataStructs.BulkTanimotoSimilarity(self.morgan_fingerprints[i], self.morgan_fingerprints[:i])
-                )
-                distances = 1 - similarities  # identical arithmetic to the original code
-                matched = np.nonzero(distances <= cutoff)[0]
-                for j in matched:
-                    j = int(j)
-                    neighbor_lists[0][j].append(i)
-                    neighbor_lists[0][i].append(j)
-
-        lengths = [len(neighbor_lists[i]) for i in range(len(neighbor_lists))]
-
-        neighbor_lists[1].extend(lengths)
-
-        return neighbor_lists
-
-    def _Darko_neighbor_lists_from_fingerprints(self, cutoff):
-        n = len(self.morgan_fingerprints)
-        neighbor_lists = [(i,0) for i in self.morgan_fingerprints]
-
-
-        for i in tqdm(range(n)):
-            if i > 0:
-                similarities = np.asarray(
-                    DataStructs.BulkTanimotoSimilarity(neighbor_lists[i][0], neighbor_lists[:i][0])
-                )
-                distances = 1 - similarities  # identical arithmetic to the original code
-                matched = np.nonzero(distances <= cutoff)[0]
-                for j in matched:
-                    j = int(j)
-                    neighbor_lists[j][1] += 1
-                    neighbor_lists[i][1] += 1
-        return neighbor_lists
-
-    def NewClusterDajeDarko(self,cutoff=0.2):
-        New plan: be more like Darko.
+    def ButinaClustering(self, n_workers=None, cutoff=0.6, checkpoint_path=None):
+        '''Applies the 1999 Darko Butina's clustering algorithm
         - Fingerprints are calculated and stored in memory
         - BulkTanimotoSimilarity is used to create a list/array of tuples: (molecule, number_of_neighbours)
         - List is sorted based on neighbours
         - First element: BulkTanimoto on every other element of the list --> if match, remove from list
         - Save first element as cluster centroid of cluster #1
         - Take the next available element and repeat BulkTanimoto --> gets faster each time
-        - Profit
+        '''
 
         n = len(self.from_idx_to_fp)
-        # from_idx_to_fp = {i:fp for i,fp in enumerate(self.morgan_fingerprints)}
         cluster_counter = 0
         # create arrays filled with 0s, to be later filled with cluster numbers and bools for cluster centroids
-        cluster_number=np.zeros((n))
-        cluster_centroid=np.zeros((n))
+        cluster_number = np.zeros(n, dtype=np.int64)
+        cluster_centroid = np.zeros(n, dtype=bool)
 
-        # calculate number of neighbors for all molecules (only once as per Butina original implementation)
-        from_idx_to_neighbors = {i:0 for i in self.from_idx_to_fp.keys()}
-
-        for i in list(from_idx_to_neighbors.keys())[1:]:
-            similarities = np.asarray(DataStructs.BulkTanimotoSimilarity(self.from_idx_to_fp[i], list(self.from_idx_to_fp.values())[:i]))
-            distances = 1 - similarities  # identical arithmetic to the original code
-            matched = np.nonzero(distances <= cutoff)[0]
-            for j in matched:
-                j = int(j)
-                from_idx_to_neighbors[j] += 1
-                from_idx_to_neighbors[i] += 1
+        # calculate number of neighbors for all molecules (only once as per Butina original implementation), parallelized
+        print(f"Counting neighbours for {n} molecules...")
+        from_idx_to_neighbors = self.calculate_neighbors_parallel(cutoff, n, n_workers=n_workers, checkpoint_path=checkpoint_path)
 
         # main loop: iteratively finds cluster centroids, assigns as cluster members all molecules within cutoff, then removes them from the dicts
         while len(self.from_idx_to_fp) > 0:
+            if cluster_counter % 1000 == 0:
+                print(f"Finding members for cluster {cluster_counter} ({len(self.from_idx_to_fp)} molecules left)...", flush=True)
 
             # find centroid, i.e. molecule with the highest number of neighbours
-            centroid_idx = list(from_idx_to_neighbors)[np.argmax(list(from_idx_to_neighbors.values()))]
+            max_pos = len(from_idx_to_neighbors) - 1 - np.argmax(list(from_idx_to_neighbors.values())[::-1])
+            centroid_idx = list(from_idx_to_neighbors)[max_pos]
             centroid_fp = self.from_idx_to_fp[centroid_idx]
 
             # remove centroid from dicts
@@ -288,57 +150,21 @@ class Cluster:
             mask = distances <= cutoff
 
             # retrieve cluster member array using numpy fancy indexing
-            cluster_members = np.asarray(list(self.from_idx_to_fp.keys()))[mask]
+            cluster_members = np.asarray(list(self.from_idx_to_fp.keys()), dtype=int)[mask]
 
-            # remove cluster members from dictionaries
-            self.from_idx_to_fp = {key:self.from_idx_to_fp[key] for key in self.from_idx_to_fp.keys() if key not in set(cluster_members)}
-            from_idx_to_neighbors = {key:from_idx_to_neighbors[key] for key in self.from_idx_to_fp.keys()}
+            # remove cluster members from dictionaries (set built ONCE, outside the comprehension)
+            members_set = set(cluster_members.tolist())
+            self.from_idx_to_fp = {key: fp for key, fp in self.from_idx_to_fp.items() if key not in members_set}
+            from_idx_to_neighbors = {key: from_idx_to_neighbors[key] for key in self.from_idx_to_fp.keys()}
 
             # update arrays with cluster members and cluster centroid
             cluster_number[cluster_members] = cluster_counter
-            cluster_centroid[centroid_idx] = 1
+            cluster_number[centroid_idx] = cluster_counter
+            cluster_centroid[centroid_idx] = True
 
             # increase cluster counter
             cluster_counter += 1
 
-        return cluster_number, cluster_centroid
+        print(f"Done. Found {np.count_nonzero(cluster_centroid)} clusters")
 
-
-
-        neighbor_lists = self._neighbor_lists_from_fingerprints(cutoff)
-
-        cluster_number=np.zeros((number_of_fps))
-        cluster_centroid=np.zeros((number_of_fps), dtype=bool)
-
-        cluster_counter = 1
-
-        while len(neighbor_lists) > 1:
-            centroid = max(neighbor_lists[1])
-
-            for i in neighbor_lists[0][centroid]:
-                cluster_number[i] = cluster_counter
-                neighbor_lists[0].pop(i)
-                neighbor_lists[1].pop(i)
-
-            cluster_centroid[centroid] = 1
-            neighbor_lists[0].pop(centroid)
-            neighbor_lists[0].pop(centroid)
-
-            cluster_counter += 1
-
-
-
-
-        clusters = self.NewClusterData(distance_matrix,number_of_fps,cutoff,isDistData=True)
-
-        # create arrays filled with 0s, to be later filled with cluster numbers and bools for cluster centroids
-
-
-
-        for i,cluster in enumerate(clusters):
-            for molecule in cluster:
-                cluster_number[molecule]=i
-            cluster_centroid[cluster[0]]=1
-            del cluster
-
-        return (cluster_number,cluster_centroid)'''
+        return (cluster_number, cluster_centroid)
